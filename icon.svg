@@ -1,0 +1,7 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M11 8h14a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-6.2l-4.6 3.9c-.65.55-1.65.09-1.65-.76V25H11a4 4 0 0 1-4-4v-9a4 4 0 0 1 4-4Z" fill="url(#doc-comment-bubble)" />
+  <path d="M12.5 14h11M12.5 19h7" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" />
+  <defs>
+    <linearGradient id="doc-comment-bubble" x1="18" y1="8" x2="18" y2="29" gradientUnits="userSpaceOnUse"><stop stop-color="#69B9FF" /><stop offset="1" stop-color="#324DE2" /></linearGradient>
+  </defs>
+</svg>

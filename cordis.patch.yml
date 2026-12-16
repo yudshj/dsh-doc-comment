@@ -1,0 +1,3 @@
+- insert:
+    - id: doc-comment
+      name: '@local/dsh-doc-comment'
