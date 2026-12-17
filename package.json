@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-doc-comment",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Select text in a right-sidebar document, write a comment, and add the quote and the comment to the composer as one card.",
   "author": "yudshj",

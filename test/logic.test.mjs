@@ -8,7 +8,10 @@ await import('../client.js')
 const noop = () => {}
 const react = { createElement: noop, Fragment: 'fragment', useCallback: f => f, useEffect: noop, useLayoutEffect: noop, useRef: value => ({ current: value }), useState: value => [value, noop] }
 const plugin = definition.factory(name => name === 'react' ? react : undefined)
-const { nextCommentIndex, locateSelection, formatComment, parseComment, summaryOf, rangeLabel, commentRule, elide } = plugin.__test
+const {
+  nextCommentIndex, locateSelection, formatComment, parseComment, summaryOf, rangeLabel, commentRule, elide,
+  sessionFileAddress, searchableText, findSpan, normalize,
+} = plugin.__test
 
 const source = [
   '---',
@@ -112,4 +115,37 @@ test('long selections keep their ends', () => {
   assert.ok(cut.length < 6000)
   assert.match(cut, /\[… 4500 characters omitted …\]/)
   assert.equal(elide('short'), 'short')
+})
+
+test('file address of a sent comment', () => {
+  assert.equal(sessionFileAddress('session-1', '/w/my notes/a#1.md'), 'dsh-resource://file/session/session-1//w/my%20notes/a%231.md')
+  assert.equal(sessionFileAddress('s', 'C:\\w\\a.md'), 'dsh-resource://file/session/s/C:/w/a.md')
+  assert.equal(sessionFileAddress('s', './docs/a.md'), 'dsh-resource://file/session/s/docs/a.md')
+})
+
+test('sent text is found again in a rendered view', () => {
+  // What the rendered document reads as: no markup, no list numbers, no link destinations.
+  const view = normalize('Notes on the release checklist We checked the draft against the list in the appendix. '
+    + 'The full checklist has 12 items, and every item is ticked. First note about the backup queue. '
+    + 'Second note about the schedule. We checked the draft against the list in the appendix.', null).norm
+  const at = text => view.indexOf(normalize(text, null).norm)
+  // A selection made in the Code view carries markup the rendered text lacks.
+  const linked = findSpan(view, 'The [full checklist](https://example.com/list?x=1) has 12 items,\nand every item', null)
+  assert.deepEqual(linked, { from: at('The full checklist'), to: at('and every item') + 'andeveryitem'.length, repeats: 1 })
+  const numbered = findSpan(view, '1. First note about the `backup` queue.\n2. Second note about the schedule.', null)
+  assert.equal(numbered.from, at('First note about'))
+  assert.equal(numbered.to, at('Second note about the schedule.') + 'secondnoteabouttheschedule'.length)
+  // Repeats: the first without a hint, the nearest with one.
+  const first = findSpan(view, 'We checked the draft against the list', null)
+  const second = findSpan(view, 'We checked the draft against the list', 0.95)
+  assert.equal(first.repeats, 2)
+  assert.equal(first.from, at('We checked'))
+  assert.ok(second.from > first.from)
+  assert.equal(findSpan(view, 'nothing like this is in the view', null), null)
+})
+
+test('an elided selection is searched by its beginning', () => {
+  const long = 'a'.repeat(5000) + 'b'.repeat(5000)
+  assert.equal(searchableText(elide(long)), 'a'.repeat(4000))
+  assert.equal(searchableText('short'), 'short')
 })

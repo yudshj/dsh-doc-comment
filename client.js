@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
       'error.insert': '没能放进输入框：对话正在发送，或当前不可编辑。',
       'sent.selected': '选中内容',
       'sent.comment': '批注',
+      'sent.jump': '点击跳到文件中的这个位置',
+      'sent.jump.file': '点击打开这个文件',
     }
     const en = {
       'action.label': 'Comment',
@@ -51,6 +53,8 @@ window.__ModuleLoader__.load({
       'error.insert': 'Could not add to the composer: a message is being sent, or the conversation cannot be edited.',
       'sent.selected': 'Selected text',
       'sent.comment': 'Comment',
+      'sent.jump': 'Click to go to this place in the file',
+      'sent.jump.file': 'Click to open this file',
     }
 
     // ── Pure helpers (exported as `__test`) ─────────────────────────────────
@@ -223,6 +227,49 @@ window.__ModuleLoader__.load({
     function rangeLabel(lines) {
       if (!lines) return ''
       return `${lines.approx ? '≈' : ''}L${lines.start}${lines.end === lines.start ? '' : `–${lines.end}`}`
+    }
+
+    /** `dsh-resource://file/session/<id>/<path>`: the address the right Sidebar opens a Session's file by. */
+    function sessionFileAddress(sessionId, path) {
+      const encode = segment => encodeURIComponent(segment).replace(/%3A/gi, ':')
+      const normalized = String(path).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+      return `dsh-resource://file/session/${encode(String(sessionId))}/${normalized.split('/').map(encode).join('/')}`
+    }
+
+    /** The part of a sent selection a view can still show: an elided selection keeps only its beginning. */
+    function searchableText(selected) {
+      const cut = String(selected ?? '').search(/\n\[… \d+ characters omitted …\]\n/)
+      return cut === -1 ? String(selected ?? '') : selected.slice(0, cut)
+    }
+
+    /**
+     * Find a selection in normalized view text, by its whole text or else by its two ends.
+     * @param norm - the view's text through {@link normalize}.
+     * @param selected - the selected text as it was sent.
+     * @param ratio - where the selection is expected, 0 to 1, to choose among repeats; null takes the first.
+     * @returns `{ from, to, repeats }` in offsets of `norm` (`to` exclusive), or null when it is not there.
+     */
+    function findSpan(norm, selected, ratio) {
+      // A selection made in the Code view carries what the rendered text never shows: link destinations and
+      // tags, and at line starts the list, heading, and quote markers.
+      const plain = selected.replace(/^[ \t]*(?:[-*+]|\d+[.)]|#{1,6}|>)[ \t]+/gm, '')
+      for (const candidate of plain === selected ? [selected] : [selected, plain]) {
+        const needle = normalize(candidate, markdownMask(candidate)).norm
+        if (needle.length < 2) continue
+        const hits = allIndexes(norm, needle)
+        if (hits.length > 0) {
+          const at = nearest(hits, norm.length, ratio)
+          return { from: at, to: at + needle.length, repeats: hits.length }
+        }
+        const size = Math.min(24, needle.length)
+        if (size < 6) continue
+        const heads = allIndexes(norm, needle.slice(0, size))
+        if (heads.length === 0) continue
+        const at = nearest(heads, norm.length, ratio)
+        const tailAt = norm.indexOf(needle.slice(-size), at)
+        return { from: at, to: tailAt !== -1 && tailAt - at <= needle.length * 3 + 400 ? tailAt + size : at + size, repeats: heads.length }
+      }
+      return null
     }
 
     function fenceFor(text) {
@@ -409,6 +456,51 @@ window.__ModuleLoader__.load({
       return { kind: 'selection', text, view, range: range.cloneRange(), lines, hint, context, signature }
     }
 
+    /**
+     * Find sent text in a rendered document.
+     * @param body - the document tab's body.
+     * @param selected - the selected text as it was sent.
+     * @param ratio - expected position, 0 to 1, among repeats.
+     * @returns `{ range, repeats }`, or null while the body does not hold the text.
+     */
+    function rangeInDom(body, selected, ratio) {
+      const doc = body.ownerDocument
+      const walker = doc.createTreeWalker(body, 4)
+      const chars = []
+      const nodes = []
+      const offsets = []
+      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+        const piece = normalize(node.data, null)
+        for (let i = 0; i < piece.norm.length; i++) {
+          chars.push(piece.norm[i])
+          nodes.push(node)
+          offsets.push(piece.map[i])
+        }
+      }
+      const span = findSpan(chars.join(''), selected, ratio)
+      if (span === null) return null
+      const last = span.to - 1
+      const range = doc.createRange()
+      range.setStart(nodes[span.from], offsets[span.from])
+      range.setEnd(nodes[last], offsets[last] + (nodes[last].data.codePointAt(offsets[last]) > 0xffff ? 2 : 1))
+      return { range, repeats: span.repeats }
+    }
+
+    /** Scroll the nearest scrolling ancestor so a range's first line sits in the upper third of it. */
+    function scrollToRange(range) {
+      const view = range.startContainer.ownerDocument.defaultView
+      const rect = range.getClientRects()[0] ?? range.getBoundingClientRect()
+      for (let element = range.startContainer.parentElement; element; element = element.parentElement) {
+        const overflow = view.getComputedStyle(element).overflowY
+        if ((overflow === 'auto' || overflow === 'scroll') && element.scrollHeight > element.clientHeight + 1) {
+          const box = element.getBoundingClientRect()
+          element.scrollTop += rect.top - box.top - Math.min(140, element.clientHeight / 3)
+          return
+        }
+      }
+      range.startContainer.parentElement?.scrollIntoView({ block: 'center' })
+    }
+
     /** The visible part of the page: fixed boxes are laid out in the layout viewport, and an on-screen keyboard shrinks only the visual one. */
     function boundsOf(doc) {
       const visual = doc.defaultView.visualViewport
@@ -501,6 +593,7 @@ window.__ModuleLoader__.load({
 .dshdc-card-meta { color: var(--dsw-alias-label-secondary); }
 .dshdc-card-quote { padding-inline-start: 8px; color: var(--dsw-alias-label-secondary); border-inline-start: 2px solid var(--dsw-alias-border-l2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .dshdc-card-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dshdc-card-hint { margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 `
 
     // ── Header button and popover ───────────────────────────────────────────
@@ -546,12 +639,23 @@ window.__ModuleLoader__.load({
         // A selection made without a mouse (touch handles, pen, keyboard) waits behind a small button.
         const [pill, setPill] = useState(null)
         const [notice, setNotice] = useState(null)
+        // The text a sent comment's card jumped to, marked for a moment.
+        const [flash, setFlash] = useState(null)
+        const flashTimer = useRef(undefined)
         const pillRef = useRef(null)
         const pressRef = useRef(null)
         const noticeTimer = useRef(undefined)
         const index = useInput(state => nextCommentIndex(state.draft))
         const live = useRef({})
         live.current = { target, comment, index, absolutePath, sessionId, pill }
+
+        const readTint = useCallback(() => {
+          const button = buttonRef.current
+          if (!button) return
+          // The accent of links and of the composer's send button; the brand token is near black in some themes.
+          const computed = button.ownerDocument.defaultView.getComputedStyle(button)
+          setTint(computed.getPropertyValue('--dsw-alias-state-business-primary').trim() || computed.getPropertyValue('--dsw-alias-brand-primary').trim())
+        }, [])
 
         const open = useCallback((capture) => {
           abortRef.current?.abort()
@@ -572,18 +676,13 @@ window.__ModuleLoader__.load({
           handledRef.current = next.signature ?? ''
           anchorRef.current = null
           busyRef.current = false
-          const button = buttonRef.current
-          if (button) {
-            // The accent of links and of the composer's send button; the brand token is near black in some themes.
-            const computed = button.ownerDocument.defaultView.getComputedStyle(button)
-            setTint(computed.getPropertyValue('--dsw-alias-state-business-primary').trim() || computed.getPropertyValue('--dsw-alias-brand-primary').trim())
-          }
+          readTint()
           setBusy(false)
           setComment('')
           setError('')
           setPill(null)
           setTarget(next)
-        }, [])
+        }, [readTint])
 
         const close = useCallback((restoreSelection) => {
           const current = live.current.target
@@ -726,23 +825,95 @@ window.__ModuleLoader__.load({
           }
         }, [open, close])
 
-        // Focus leaves the document for the comment field, so the commented range keeps its own highlight.
+        // Focus leaves the document for the comment field, so the commented range keeps its own highlight;
+        // the text a sent card jumped to is marked the same way.
         const targetId = target?.id
+        const flashId = flash?.id
         useEffect(() => {
-          const range = live.current.target?.range
-          const view = range?.startContainer.ownerDocument.defaultView
-          if (!range || !view?.CSS?.highlights || typeof view.Highlight !== 'function') return undefined
+          const ranges = [live.current.target?.range, flash?.range].filter(Boolean)
+          const view = ranges[0]?.startContainer.ownerDocument.defaultView
+          if (ranges.length === 0 || !view?.CSS?.highlights || typeof view.Highlight !== 'function') return undefined
           let highlight = view.CSS.highlights.get(HIGHLIGHT)
           if (!highlight) {
             highlight = new view.Highlight()
             view.CSS.highlights.set(HIGHLIGHT, highlight)
           }
-          highlight.add(range)
+          for (const range of ranges) highlight.add(range)
           return () => {
-            highlight.delete(range)
+            for (const range of ranges) highlight.delete(range)
             if (highlight.size === 0) view.CSS.highlights.delete(HIGHLIGHT)
           }
-        }, [targetId])
+        }, [targetId, flashId])
+
+        // A sent comment's card asks for its place in this file. Code and Plain text land on the line through
+        // the tab's own `line` parameter; rendered Markdown has no source lines, so the sent text is found in
+        // the rendered document, loading further pages while it is not there yet.
+        useEffect(() => {
+          let cancelled = false
+          let timer
+          let abort = null
+          const reveal = (request) => {
+            const now = live.current
+            if (request.taken || request.path !== now.absolutePath || request.sessionId !== now.sessionId) return
+            request.taken = true
+            clearTimeout(timer)
+            abort?.abort()
+            const text = searchableText(request.selected)
+            if (text.trim() === '') return
+            // Among repeats, the one nearest the line's place in the source.
+            let ratio = null
+            let settled = !(request.start > 0) || !services.remote
+            if (!settled) {
+              abort = new AbortController()
+              readSource(now.sessionId, now.absolutePath, abort.signal).then((source) => {
+                if (source === null || source === '') return
+                const starts = lineStartsOf(source)
+                ratio = starts[Math.min(request.start, starts.length) - 1] / source.length
+              }).catch(() => {}).finally(() => { settled = true })
+            }
+            let tries = 0
+            let pages = 0
+            const attempt = () => {
+              if (cancelled) return
+              tries++
+              const again = () => { if (tries < 60) timer = setTimeout(attempt, 150) }
+              const frame = frameOf(buttonRef.current)
+              const body = frame?.querySelector('[data-textpreview-body]')
+              const renderer = frame?.getAttribute('data-document-preview') ?? ''
+              if (!body || renderer === '' || (!settled && tries < 20)) {
+                again()
+                return
+              }
+              if (!renderer.endsWith('/markdown')) return
+              const found = rangeInDom(body, text, ratio)
+              if (found === null) {
+                const more = frame.querySelector('[data-textpreview-more]')
+                if (more && !more.disabled && pages < 40) {
+                  pages++
+                  more.click()
+                }
+                again()
+                return
+              }
+              scrollToRange(found.range)
+              readTint()
+              setFlash({ id: ++serial.current, range: found.range })
+              clearTimeout(flashTimer.current)
+              flashTimer.current = setTimeout(() => { setFlash(null) }, 2600)
+            }
+            attempt()
+          }
+          services.listeners.add(reveal)
+          const pending = services.pending
+          if (pending !== null && Date.now() - pending.at < 8000) reveal(pending)
+          return () => {
+            cancelled = true
+            services.listeners.delete(reveal)
+            clearTimeout(timer)
+            clearTimeout(flashTimer.current)
+            abort?.abort()
+          }
+        }, [readTint])
 
         // Below the selection's last line, or above its first when the viewport ends there.
         const place = useCallback(() => {
@@ -874,7 +1045,9 @@ window.__ModuleLoader__.load({
           onClick: onButton,
         }, h(CommentIcon, { size: 15 }))
         // One element shape in every state, so opening the popover never remounts the button.
-        if (target === null && pill === null && notice === null) return h(React.Fragment, null, button, null)
+        if (target === null && pill === null && notice === null && flash === null) return h(React.Fragment, null, button, null)
+        const highlightStyle = target === null && flash === null ? null
+          : h('style', { key: 'highlight' }, `::highlight(${HIGHLIGHT}) { background-color: color-mix(in srgb, ${tint || 'Highlight'} 30%, transparent); }`)
 
         const pillButton = target !== null || pill === null ? null : h('button', {
           key: `pill-${pill.id}`, ref: pillRef, type: 'button', className: 'dshdc-pill', 'data-doc-comment-pill': '',
@@ -885,14 +1058,14 @@ window.__ModuleLoader__.load({
         const note = notice === null ? null : h('div', {
           key: `note-${notice.id}`, className: 'dshdc-note', role: 'status', style: { left: notice.left, top: notice.top },
         }, t('notice.added'))
-        if (target === null) return h(React.Fragment, null, button, h(Portal, { onKeyDownCapture: onDocumentKey }, pillButton, note))
+        if (target === null) return h(React.Fragment, null, button, h(Portal, { onKeyDownCapture: onDocumentKey }, highlightStyle, pillButton, note))
 
         const whole = target.kind === 'file'
         const empty = comment.trim() === ''
         const addLabel = t(empty && !whole ? 'popover.addReference' : 'popover.add')
         const range = whole ? t('popover.wholeFile') : target.locating ? t('popover.locating') : rangeLabel(target.lines)
         return h(React.Fragment, null, button, h(Portal, { onKeyDownCapture: onDocumentKey },
-          h('style', null, `::highlight(${HIGHLIGHT}) { background-color: color-mix(in srgb, ${tint || 'Highlight'} 30%, transparent); }`),
+          highlightStyle,
           note,
           h('div', {
             key: target.id, ref: popRef, className: 'dshdc-pop', role: 'dialog', 'aria-label': t('popover.title'),
@@ -921,102 +1094,112 @@ window.__ModuleLoader__.load({
 
     // ── Sent comment ────────────────────────────────────────────────────────
 
-    /** A sent comment as the composer showed it: file and range, then the comment; hover shows all of it. */
-    function SentComment({ node, t }) {
-      const data = node.data
-      const chipRef = useRef(null)
-      const cardRef = useRef(null)
-      const timer = useRef(undefined)
-      const [pinned, setPinned] = useState(false)
-      const pinnedRef = useRef(false)
-      pinnedRef.current = pinned
-      const lines = data.start > 0 ? { start: data.start, end: data.end, approx: data.approx } : null
-      const range = rangeLabel(lines)
-      const name = fileName(data.path)
-      const show = useCallback(() => {
-        clearTimeout(timer.current)
-        const card = cardRef.current
-        const chip = chipRef.current
-        if (!card || !chip || typeof card.showPopover !== 'function') return
-        try {
-          if (!card.matches(':popover-open')) card.showPopover()
-          const root = card.ownerDocument.documentElement
-          const rect = chip.getBoundingClientRect()
-          const left = Math.max(8, Math.min(rect.left, root.clientWidth - card.offsetWidth - 8))
-          let top = rect.bottom + 6
-          if (top + card.offsetHeight > root.clientHeight - 8) top = Math.max(8, rect.top - card.offsetHeight - 6)
-          card.style.left = `${Math.round(left)}px`
-          card.style.top = `${Math.round(top)}px`
-        } catch (_error) {
-          // Without the Popover API the chip still names the file, range, and comment.
+    /**
+     * @param services - `jump`: open the file in the right Sidebar at the comment's place.
+     * @returns the `conversation.user.text.node` renderer of a sent comment: file and range, then the comment,
+     *   as the composer showed it. Hover shows all of it; a click goes to the file.
+     */
+    function createSentComment(services) {
+      return function SentComment({ node, sessionId, t }) {
+        const data = node.data
+        const chipRef = useRef(null)
+        const cardRef = useRef(null)
+        const timer = useRef(undefined)
+        const lines = data.start > 0 ? { start: data.start, end: data.end, approx: data.approx } : null
+        const range = rangeLabel(lines)
+        const name = fileName(data.path)
+        const show = useCallback(() => {
+          clearTimeout(timer.current)
+          const card = cardRef.current
+          const chip = chipRef.current
+          if (!card || !chip || typeof card.showPopover !== 'function') return
+          try {
+            if (!card.matches(':popover-open')) card.showPopover()
+            const bounds = boundsOf(card.ownerDocument)
+            const rect = chip.getBoundingClientRect()
+            const left = Math.max(bounds.left + 8, Math.min(rect.left, bounds.right - card.offsetWidth - 8))
+            let top = rect.bottom + 6
+            if (top + card.offsetHeight > bounds.bottom - 8) top = Math.max(bounds.top + 8, rect.top - card.offsetHeight - 6)
+            card.style.left = `${Math.round(left)}px`
+            card.style.top = `${Math.round(top)}px`
+          } catch (_error) {
+            // Without the Popover API the chip still names the file, range, and comment.
+          }
+        }, [])
+        const hideNow = useCallback(() => {
+          clearTimeout(timer.current)
+          try {
+            if (cardRef.current?.matches(':popover-open')) cardRef.current.hidePopover()
+          } catch (_error) {
+            // Nothing is open.
+          }
+        }, [])
+        const leave = () => {
+          clearTimeout(timer.current)
+          timer.current = setTimeout(hideNow, 120)
         }
-      }, [])
-      const hideNow = useCallback(() => {
-        clearTimeout(timer.current)
-        try {
-          if (cardRef.current?.matches(':popover-open')) cardRef.current.hidePopover()
-        } catch (_error) {
-          // Nothing is open.
+        useEffect(() => () => { clearTimeout(timer.current) }, [])
+        const jump = (event) => {
+          // Text in the card can be selected and copied without leaving the conversation.
+          if (cardRef.current?.contains(event.target)) return
+          const opened = services.jump({ sessionId, path: data.path, start: data.start, end: data.end, selected: data.selected })
+          // Without a right Sidebar the card is all there is to show.
+          if (opened) hideNow()
+          else show()
         }
-      }, [])
-      // Hover previews the card; a click keeps it open until a press elsewhere or Escape.
-      const leave = () => {
-        clearTimeout(timer.current)
-        if (!pinnedRef.current) timer.current = setTimeout(hideNow, 120)
+        const onKey = (event) => {
+          if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+          event.preventDefault()
+          jump(event)
+        }
+        const body = data.comment !== '' ? data.comment : data.selected === '' ? '' : `“${clip(data.selected, 40)}”`
+        const hint = t(lines === null ? 'sent.jump.file' : 'sent.jump')
+        return h('span', {
+          ref: chipRef, className: 'dshdc-chip', 'data-doc-comment': data.index, role: 'link', tabIndex: 0, 'aria-description': hint,
+          onMouseEnter: show, onMouseLeave: leave, onClick: jump, onKeyDown: onKey,
+        },
+        h(CommentIcon, { size: 16 }),
+        h('span', { className: 'dshdc-chip-text' }, range === '' ? name : `${name} ${range}`, body === '' ? null : ' ',
+          body === '' ? null : h('span', { className: 'dshdc-chip-body' }, clip(body, 200))),
+        h('span', { ref: cardRef, popover: 'manual', className: 'dshdc-card', 'data-doc-comment-card': '' },
+          h('span', { className: 'dshdc-card-path' }, data.path),
+          range === '' ? null : h('span', { className: 'dshdc-card-meta' }, range),
+          data.selected === '' ? null : h('span', { className: 'dshdc-card-meta' }, t('sent.selected')),
+          data.selected === '' ? null : h('span', { className: 'dshdc-card-quote' }, data.selected),
+          data.comment === '' ? null : h('span', { className: 'dshdc-card-meta' }, t('sent.comment')),
+          data.comment === '' ? null : h('span', { className: 'dshdc-card-body' }, data.comment),
+          h('span', { className: 'dshdc-card-hint' }, hint)))
       }
-      useEffect(() => () => { clearTimeout(timer.current) }, [])
-      useEffect(() => {
-        const doc = chipRef.current?.ownerDocument
-        if (!pinned || !doc) return undefined
-        const release = () => {
-          setPinned(false)
-          hideNow()
-        }
-        const onPointerDown = (event) => { if (!chipRef.current?.contains(event.target)) release() }
-        const onKeyDown = (event) => { if (event.key === 'Escape') release() }
-        doc.addEventListener('pointerdown', onPointerDown, true)
-        doc.addEventListener('keydown', onKeyDown, true)
-        return () => {
-          doc.removeEventListener('pointerdown', onPointerDown, true)
-          doc.removeEventListener('keydown', onKeyDown, true)
-        }
-      }, [pinned, hideNow])
-      const onKey = (event) => {
-        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
-        event.preventDefault()
-        toggle(event)
-      }
-      const toggle = (event) => {
-        if (cardRef.current?.contains(event.target)) return
-        if (pinned) {
-          setPinned(false)
-          hideNow()
-        } else {
-          setPinned(true)
-          show()
-        }
-      }
-      const body = data.comment !== '' ? data.comment : data.selected === '' ? '' : `“${clip(data.selected, 40)}”`
-      return h('span', {
-        ref: chipRef, className: 'dshdc-chip', 'data-doc-comment': data.index, role: 'button', tabIndex: 0,
-        'aria-expanded': pinned ? 'true' : 'false', onMouseEnter: show, onMouseLeave: leave, onClick: toggle, onKeyDown: onKey,
-      },
-      h(CommentIcon, { size: 16 }),
-      h('span', { className: 'dshdc-chip-text' }, range === '' ? name : `${name} ${range}`, body === '' ? null : ' ',
-        body === '' ? null : h('span', { className: 'dshdc-chip-body' }, clip(body, 200))),
-      h('span', { ref: cardRef, popover: 'manual', className: 'dshdc-card', 'data-doc-comment-card': '' },
-        h('span', { className: 'dshdc-card-path' }, data.path),
-        range === '' ? null : h('span', { className: 'dshdc-card-meta' }, range),
-        data.selected === '' ? null : h('span', { className: 'dshdc-card-meta' }, t('sent.selected')),
-        data.selected === '' ? null : h('span', { className: 'dshdc-card-quote' }, data.selected),
-        data.comment === '' ? null : h('span', { className: 'dshdc-card-meta' }, t('sent.comment')),
-        data.comment === '' ? null : h('span', { className: 'dshdc-card-body' }, data.comment)))
     }
 
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        const services = { remote: null }
+        const services = {
+          remote: null,
+          open: null,
+          /** Document tabs waiting to show the place a sent comment names. */
+          listeners: new Set(),
+          /** The latest jump, for a tab that mounts because of it. */
+          pending: null,
+          /**
+           * Open a sent comment's file in the right Sidebar and ask its tab to show the commented text.
+           * @returns false when there is no right Sidebar to open it in.
+           */
+          jump(request) {
+            if (services.open === null) return false
+            const pending = { ...request, at: Date.now(), taken: false }
+            services.pending = pending
+            try {
+              services.open(request.sessionId, request.path, request.start)
+            } catch (_error) {
+              services.pending = null
+              return false
+            }
+            for (const listener of [...services.listeners]) listener(pending)
+            return true
+          },
+        }
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'doc-comment: dictionaries')
         ctx.effect(() => {
           const style = document.createElement('style')
@@ -1032,6 +1215,14 @@ window.__ModuleLoader__.load({
             return () => { services.remote = null }
           }, 'doc-comment: file reader')
         })
+        ctx.inject(['sidebarRight'], (inner) => {
+          inner.effect(() => {
+            services.open = (sessionId, path, line) => {
+              inner.sidebarRight.openResource(sessionFileAddress(sessionId, path), line > 0 ? { params: { line } } : {})
+            }
+            return () => { services.open = null }
+          }, 'doc-comment: file opener')
+        })
         const Action = createAction(services)
         ctx.slots.inject('sidebar.right.tab.document.actions', () => ctx.slots.register({
           name: 'sidebar.right.tab.document.actions', id: 'doc-comment', order: -10, locale: NS,
@@ -1041,11 +1232,12 @@ window.__ModuleLoader__.load({
           inner.effect(() => inner.uiConversation.userText.register(commentRule), 'doc-comment: sent comment rule')
           inner.slots.inject('conversation.user.text.node', () => inner.slots.register({
             name: 'conversation.user.text.node', key: 'doc-comment', locale: NS,
-          }, SentComment))
+          }, createSentComment(services)))
         })
       },
       __test: {
         nextCommentIndex, locateSelection, formatComment, parseComment, summaryOf, rangeLabel, commentRule, elide, clip, fileName,
+        sessionFileAddress, searchableText, findSpan, normalize,
       },
     }
   },
